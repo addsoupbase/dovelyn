@@ -329,6 +329,262 @@ function minify(text, type, settings) {
     throw TypeError('Unsupported mime type!', { cause: type })
 }
 window.minify = minify
+const TEMPLATE_LIMITS = Object.freeze({
+    maxExpressionLength: 2_000,
+    maxAstNodes: 250,
+    maxAstDepth: 24,
+    maxCallsPerFile: 200,
+    maxEvalTimeMs: 250
+})
+const TEMPLATE_BLOCKED_PROPERTIES = new Set(['__proto__', 'prototype', 'constructor'])
+const TEMPLATE_BLOCKED_IDENTIFIERS = new Set(['globalThis', 'window', 'document', 'Function', 'eval'])
+const SAFE_EXPR_CACHE = new Map
+function getScopeSignature(scopeKeys) {
+    return Array.from(scopeKeys).sort().join('\x1f')
+}
+function countAstStats(node, depth = 0, stats = { nodes: 0, depth: 0 }) {
+    if (!node || typeof node !== 'object') return stats
+    ++stats.nodes
+    if (depth > stats.depth) stats.depth = depth
+    for (let key in node) {
+        let value = node[key]
+        if (!value || key === 'start' || key === 'end' || key === 'loc') continue
+        if (Array.isArray(value))
+            for (let child of value) countAstStats(child, depth + 1, stats)
+        else countAstStats(value, depth + 1, stats)
+    }
+    return stats
+}
+function createTemplateScope(context) {
+    return Object.freeze({
+        path: context.path,
+        tempPath: context.tempPath,
+        inline: context.inline.bind(context),
+        get: context.get.bind(context),
+        exists: context.exists.bind(context),
+        overwrite: context.overwrite.bind(context),
+        ffmpeg: context.ffmpeg.bind(context),
+        escapeHTML: context.escapeHTML.bind(context),
+        uneval: context.uneval,
+        Codec: context.Codec,
+        localise: context.localise
+    })
+}
+function isPlainKey(node) {
+    if (node.type === 'Identifier') return node.name
+    if (node.type === 'Literal' && typeof node.value === 'string') return node.value
+    return null
+}
+function assertSafeAst(node, scopeKeys) {
+    switch (node.type) {
+        case 'Literal':
+        case 'TemplateElement':
+            return
+        case 'Identifier': {
+            if (TEMPLATE_BLOCKED_IDENTIFIERS.has(node.name))
+                throw Error(`Identifier "${node.name}" is not allowed in templates`)
+            if (!(scopeKeys.has(node.name) || node.name === 'undefined' || node.name === 'NaN' || node.name === 'Infinity'))
+                throw Error(`Unknown identifier "${node.name}" in template expression`)
+            return
+        }
+        case 'ArrayExpression':
+            return node.elements.forEach(el => el && assertSafeAst(el, scopeKeys))
+        case 'ObjectExpression':
+            return node.properties.forEach(prop => {
+                if (prop.type !== 'Property' || prop.kind !== 'init' || prop.method || prop.shorthand || prop.computed)
+                    throw Error('Only plain object literals are allowed in templates')
+                let key = isPlainKey(prop.key)
+                if (key == null || TEMPLATE_BLOCKED_PROPERTIES.has(key))
+                    throw Error(`Object key "${key}" is not allowed in templates`)
+                assertSafeAst(prop.value, scopeKeys)
+            })
+        case 'TemplateLiteral':
+            node.expressions.forEach(exp => assertSafeAst(exp, scopeKeys))
+            return
+        case 'UnaryExpression':
+            if (!['+', '-', '!', '~', 'typeof'].includes(node.operator))
+                throw Error(`Unary operator "${node.operator}" is not allowed`)
+            return assertSafeAst(node.argument, scopeKeys)
+        case 'BinaryExpression':
+            if (!['==', '!=', '===', '!==', '<', '<=', '>', '>=', '+', '-', '*', '/', '%', '**', '|', '&', '^', '<<', '>>', '>>>', 'in'].includes(node.operator))
+                throw Error(`Binary operator "${node.operator}" is not allowed`)
+            assertSafeAst(node.left, scopeKeys)
+            assertSafeAst(node.right, scopeKeys)
+            return
+        case 'LogicalExpression':
+            if (!['||', '&&', '??'].includes(node.operator))
+                throw Error(`Logical operator "${node.operator}" is not allowed`)
+            assertSafeAst(node.left, scopeKeys)
+            assertSafeAst(node.right, scopeKeys)
+            return
+        case 'ConditionalExpression':
+            assertSafeAst(node.test, scopeKeys)
+            assertSafeAst(node.consequent, scopeKeys)
+            assertSafeAst(node.alternate, scopeKeys)
+            return
+        case 'MemberExpression': {
+            assertSafeAst(node.object, scopeKeys)
+            if (node.computed) throw Error('Computed property access is not allowed in templates')
+            if (node.property.type !== 'Identifier') throw Error('Invalid property access in template')
+            if (TEMPLATE_BLOCKED_PROPERTIES.has(node.property.name))
+                throw Error(`Property "${node.property.name}" is not allowed in templates`)
+            return
+        }
+        case 'CallExpression':
+            assertSafeAst(node.callee, scopeKeys)
+            node.arguments.forEach(arg => assertSafeAst(arg, scopeKeys))
+            return
+        case 'ChainExpression':
+            return assertSafeAst(node.expression, scopeKeys)
+        default:
+            throw Error(`Unsupported syntax "${node.type}" in template expression`)
+    }
+}
+function compileTemplateExpr(expr, scopeKeys) {
+    if (!globalThis.acorn?.parseExpressionAt)
+        throw Error('Acorn parser is unavailable, cannot evaluate template expressions')
+    let cacheKey = expr + '\x1e' + getScopeSignature(scopeKeys)
+    if (SAFE_EXPR_CACHE.has(cacheKey)) return SAFE_EXPR_CACHE.get(cacheKey)
+    if (expr.length > TEMPLATE_LIMITS.maxExpressionLength)
+        throw Error(`Template expression exceeds max length (${TEMPLATE_LIMITS.maxExpressionLength})`)
+    let ast = acorn.parseExpressionAt(expr, 0, { ecmaVersion: 'latest' })
+    if (ast.end !== expr.length)
+        throw Error('Template expression must contain exactly one expression')
+    let stats = countAstStats(ast)
+    if (stats.nodes > TEMPLATE_LIMITS.maxAstNodes)
+        throw Error(`Template expression exceeds AST node limit (${TEMPLATE_LIMITS.maxAstNodes})`)
+    if (stats.depth > TEMPLATE_LIMITS.maxAstDepth)
+        throw Error(`Template expression exceeds AST depth limit (${TEMPLATE_LIMITS.maxAstDepth})`)
+    assertSafeAst(ast, scopeKeys)
+    SAFE_EXPR_CACHE.set(cacheKey, ast)
+    return ast
+}
+function getProperty(object, key) {
+    if (TEMPLATE_BLOCKED_PROPERTIES.has(key))
+        throw Error(`Property "${key}" is blocked in template expressions`)
+    return Reflect.get(object, key)
+}
+async function evaluateTemplateAst(node, scope, budget) {
+    if (++budget.nodesVisited > TEMPLATE_LIMITS.maxAstNodes)
+        throw Error(`Template evaluation exceeded node limit (${TEMPLATE_LIMITS.maxAstNodes})`)
+    if (performance.now() - budget.start > TEMPLATE_LIMITS.maxEvalTimeMs)
+        throw Error(`Template evaluation exceeded time limit (${TEMPLATE_LIMITS.maxEvalTimeMs}ms)`)
+    switch (node.type) {
+        case 'Literal': return node.value
+        case 'Identifier':
+            return node.name === 'undefined' ? undefined
+                : node.name === 'NaN' ? NaN
+                    : node.name === 'Infinity' ? Infinity
+                        : getProperty(scope, node.name)
+        case 'ArrayExpression': {
+            let out = []
+            for (let el of node.elements) out.push(el ? await evaluateTemplateAst(el, scope, budget) : undefined)
+            return out
+        }
+        case 'ObjectExpression': {
+            let out = {}
+            for (let prop of node.properties) {
+                let key = isPlainKey(prop.key)
+                out[key] = await evaluateTemplateAst(prop.value, scope, budget)
+            }
+            return out
+        }
+        case 'TemplateLiteral': {
+            let out = ''
+            for (let i = 0; i < node.quasis.length; ++i) {
+                out += node.quasis[i].value.cooked ?? ''
+                if (i < node.expressions.length)
+                    out += String(await evaluateTemplateAst(node.expressions[i], scope, budget))
+            }
+            return out
+        }
+        case 'UnaryExpression': {
+            let argument = await evaluateTemplateAst(node.argument, scope, budget)
+            switch (node.operator) {
+                case '+': return +argument
+                case '-': return -argument
+                case '!': return !argument
+                case '~': return ~argument
+                case 'typeof': return typeof argument
+            }
+        }
+        case 'BinaryExpression': {
+            let left = await evaluateTemplateAst(node.left, scope, budget)
+            let right = await evaluateTemplateAst(node.right, scope, budget)
+            switch (node.operator) {
+                case '==': return left == right
+                case '!=': return left != right
+                case '===': return left === right
+                case '!==': return left !== right
+                case '<': return left < right
+                case '<=': return left <= right
+                case '>': return left > right
+                case '>=': return left >= right
+                case '+': return left + right
+                case '-': return left - right
+                case '*': return left * right
+                case '/': return left / right
+                case '%': return left % right
+                case '**': return left ** right
+                case '|': return left | right
+                case '&': return left & right
+                case '^': return left ^ right
+                case '<<': return left << right
+                case '>>': return left >> right
+                case '>>>': return left >>> right
+                case 'in': return left in right
+            }
+        }
+        case 'LogicalExpression': {
+            let left = await evaluateTemplateAst(node.left, scope, budget)
+            switch (node.operator) {
+                case '||': return left || await evaluateTemplateAst(node.right, scope, budget)
+                case '&&': return left && await evaluateTemplateAst(node.right, scope, budget)
+                case '??': return left ?? await evaluateTemplateAst(node.right, scope, budget)
+            }
+        }
+        case 'ConditionalExpression':
+            return await evaluateTemplateAst(node.test, scope, budget)
+                ? await evaluateTemplateAst(node.consequent, scope, budget)
+                : await evaluateTemplateAst(node.alternate, scope, budget)
+        case 'MemberExpression': {
+            let object = await evaluateTemplateAst(node.object, scope, budget)
+            if (node.optional && object == null) return undefined
+            return getProperty(object, node.property.name)
+        }
+        case 'ChainExpression':
+            return evaluateTemplateAst(node.expression, scope, budget)
+        case 'CallExpression': {
+            if (++budget.calls > TEMPLATE_LIMITS.maxCallsPerFile)
+                throw Error(`Template evaluation exceeded call limit (${TEMPLATE_LIMITS.maxCallsPerFile})`)
+            let thisArg = null
+            let fn
+            if (node.callee.type === 'MemberExpression') {
+                thisArg = await evaluateTemplateAst(node.callee.object, scope, budget)
+                if (node.callee.optional && thisArg == null) return undefined
+                fn = getProperty(thisArg, node.callee.property.name)
+            }
+            else fn = await evaluateTemplateAst(node.callee, scope, budget)
+            if (node.optional && fn == null) return undefined
+            if (typeof fn !== 'function') throw TypeError('Attempted to call a non-function in template expression')
+            let args = []
+            for (let arg of node.arguments) args.push(await evaluateTemplateAst(arg, scope, budget))
+            return await Reflect.apply(fn, thisArg, args)
+        }
+    }
+    throw Error(`Unsupported syntax "${node.type}" in template evaluator`)
+}
+async function evaluateTemplateExpression(code, scope, offset, path, budget) {
+    let scopeKeys = new Set(Reflect.ownKeys(scope).filter(k => typeof k === 'string'))
+    let ast
+    try {
+        ast = compileTemplateExpr(code, scopeKeys)
+    }
+    catch (e) {
+        throw new SyntaxError(`[template] ${path}:${offset}: ${e.message}`, { cause: e })
+    }
+    return evaluateTemplateAst(ast, scope, budget)
+}
 async function evalTemplateFile(fileHandle,
     oldPath,
     newPath,
@@ -339,6 +595,12 @@ async function evalTemplateFile(fileHandle,
     try {
         var [inputText, outputText] = await Promise.all([inputFile.text(), outputFileHandle.getFile().then(o => o.text())])
         let context = new Context(newPath, oldPath, parentFolder)
+        let scope = createTemplateScope(context)
+        let budget = {
+            calls: 0,
+            nodesVisited: 0,
+            start: performance.now()
+        }
         let text = inputText
         console.groupCollapsed(oldPath)
         await Promise.all(Array.from(inputText.matchAll(R.HTMLComment), async comment => {
@@ -346,8 +608,7 @@ async function evalTemplateFile(fileHandle,
             R.HTMLComment.lastIndex = 0
             if (R.HTMLComment.test(tmp)) {
                 let code = comment[1].trim()
-                let func = EVAL(code)
-                let result = await func.call(context, comment.index)
+                let result = await evaluateTemplateExpression(code, scope, comment.index, oldPath, budget)
                 if (result === Object(result)) result = await result.toString()
                 text = text.replaceAll(tmp, result ?? '')
             }
@@ -471,20 +732,6 @@ Object.defineProperty(Blob.prototype, 'meta', {
         }
     }
 })
-function EVAL(code) {
-    let cache = EVAL.cache
-    if (cache.has(code)) return cache.get(code)
-    let out = Function(
-        `with(this)return(async()=>{'use strict';${code}
-})()`)
-    cache.set(code, out)
-    return out
-}
-EVAL.cache = new Map
-setInterval(() => {
-    console.debug('Clearing caches...')
-    EVAL.cache.clear()
-}, 1_000_000) // 16 mins
 async function getHandle(path, base, create) {
     base ??= root
     if (path[0] === '/') {
